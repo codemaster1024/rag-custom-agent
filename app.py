@@ -3,204 +3,225 @@ import time
 from src.rag import build_vectorstore, get_retriever, get_indexed_files, delete_file_from_index
 from src.tools import get_all_tools
 from src.agent import build_agent
-from src.config import LLM_MODEL, EMBEDDING_MODEL
+from src.config import LLM_MODEL, EMBEDDING_MODEL, CHROMA_DB_DIR
+from src.history import load_history, save_history, add_message, delete_session, new_session
+from src.advisor import get_or_generate_profile
 import os
 
-st.set_page_config(page_title="RAG 智能客服", page_icon="🤖", layout="wide")
+st.set_page_config(
+    page_title="RAG 智能客服",
+    page_icon="🤖",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# ── 全局样式 ──
+st.markdown("""
+<style>
+.stChatMessage { border-radius: 12px; }
+.suggestion-btn { margin: 4px 0; }
+[data-testid="stSidebar"] { min-width: 300px; }
+</style>
+""", unsafe_allow_html=True)
+
+# ── 初始化 Session State ──
+if "sessions" not in st.session_state:
+    st.session_state.sessions = load_history() or {"默认对话": []}
+if "current_session" not in st.session_state:
+    st.session_state.current_session = list(st.session_state.sessions.keys())[0]
+if "profile" not in st.session_state:
+    st.session_state.profile = None
 
 # ── 侧边栏 ──
 with st.sidebar:
-    st.header("📚 知识库管理")
-
-    # 多文件上传
+    # 知识库区域
+    st.markdown("### 📚 知识库")
     uploaded_files = st.file_uploader(
-        "上传 PDF 文件（支持多个）",
+        "上传 PDF（支持多个）",
         type="pdf",
         accept_multiple_files=True,
+        label_visibility="collapsed",
     )
-
     if uploaded_files:
-            if st.button("🔄 处理上传文件", type="primary"):
-                for f in uploaded_files:
-                    file_bytes = f.read()
-                    with st.spinner(f"处理 {f.name}..."):
-                        try:
-                            _, is_new = build_vectorstore(file_bytes, f.name)
-                            if is_new:
-                                st.success(f"✅ {f.name} 向量化完成")
-                            else:
-                                st.info(f"⏭️ {f.name} 已存在，跳过")
-                        except ValueError as e:
-                            st.error(f"❌ {f.name} 解析失败：{e}")
-                        except ConnectionError as e:
-                            st.error(f"🌐 {f.name} 网络错误：{e}")
-                            st.caption("请检查 .env 中的 API Key 和 BASE_URL 是否正确")
-                            break  # API 有问题就停止后续处理
-                        except Exception as e:
-                            st.error(f"⚠️ {f.name} 处理时发生未知错误：{e}")
-                st.cache_resource.clear()
+        if st.button("⚡ 开始处理", type="primary", use_container_width=True):
+            progress = st.progress(0)
+            for i, f in enumerate(uploaded_files):
+                file_bytes = f.read()
+                with st.spinner(f"处理 {f.name}..."):
+                    try:
+                        _, is_new = build_vectorstore(file_bytes, f.name)
+                        if is_new:
+                            st.success(f"✅ {f.name}")
+                        else:
+                            st.info(f"⏭️ {f.name} 已存在")
+                    except ValueError as e:
+                        st.error(f"❌ {f.name}：{e}")
+                    except ConnectionError as e:
+                        st.error(f"🌐 网络错误：{e}")
+                        break
+                    except Exception as e:
+                        st.error(f"⚠️ {f.name}：{e}")
+                progress.progress((i + 1) / len(uploaded_files))
+
+            # 清除缓存让 profile 重新生成
+            if os.path.exists(os.path.join(CHROMA_DB_DIR, "assistant_profile.json")):
+                os.remove(os.path.join(CHROMA_DB_DIR, "assistant_profile.json"))
+            st.session_state.profile = None
+            st.cache_resource.clear()
+            st.rerun()
+
+    # 已索引文件
+    indexed = get_indexed_files()
+    if indexed:
+        st.markdown("**已加载文件：**")
+        for filename, info in indexed.items():
+            col1, col2 = st.columns([4, 1])
+            with col1:
+                st.caption(f"📄 {filename[:20]}{'...' if len(filename)>20 else ''}")
+                st.caption(f"　{info['pages']}页 · {info['chunks']}块")
+            with col2:
+                if st.button("✕", key=f"del_{filename}", help=f"删除 {filename}"):
+                    delete_file_from_index(filename)
+                    if os.path.exists(os.path.join(CHROMA_DB_DIR, "assistant_profile.json")):
+                        os.remove(os.path.join(CHROMA_DB_DIR, "assistant_profile.json"))
+                    st.session_state.profile = None
+                    st.cache_resource.clear()
+                    st.rerun()
+
+    st.divider()
+
+    # 对话管理
+    st.markdown("### 💬 对话列表")
+
+    # 新建对话
+    with st.expander("➕ 新建对话"):
+        new_name = st.text_input("对话名称", placeholder="例如：法律咨询", label_visibility="collapsed")
+        if st.button("创建", use_container_width=True) and new_name.strip():
+            if new_name in st.session_state.sessions:
+                st.warning("名称已存在")
+            else:
+                st.session_state.sessions = new_session(st.session_state.sessions, new_name)
+                st.session_state.current_session = new_name
+                st.rerun()
+
+    # 对话列表
+    for sname in list(st.session_state.sessions.keys()):
+        msgs = st.session_state.sessions[sname]
+        is_active = sname == st.session_state.current_session
+        col1, col2, col3 = st.columns([4, 1, 1])
+        with col1:
+            label = f"**{sname}**" if is_active else sname
+            count = f" ({len(msgs)//2}条)" if msgs else ""
+            if st.button(f"{label}{count}", key=f"sess_{sname}", use_container_width=True):
+                st.session_state.current_session = sname
+                st.rerun()
+        with col2:
+            if msgs:
+                lines = [f"# {sname}\n"]
+                for msg in st.session_state.sessions[sname]:
+                    role = "用户" if msg["role"] == "user" else "助手"
+                    lines.append(f"**{role}：** {msg['content']}\n")
+                st.download_button(
+                    "导出",
+                    data="\n".join(lines),
+                    file_name=f"{sname}.md",
+                    mime="text/markdown",
+                    key=f"export_{sname}_{len(msgs)}",
+                )
+        with col3:
+            if st.button("删除", key=f"clear_{sname}"):
+                st.session_state.sessions = delete_session(
+                    st.session_state.sessions, sname
+                )
+                if sname == st.session_state.current_session:
+                    remaining = list(st.session_state.sessions.keys())
+                    st.session_state.current_session = remaining[0] if remaining else "默认对话"
+                    if not remaining:
+                        st.session_state.sessions = new_session({}, "默认对话")
                 st.rerun()
 
     st.divider()
-
-    # 已索引文件列表
-    indexed = get_indexed_files()
-    if indexed:
-        st.markdown("**已索引文件：**")
-        for filename, info in indexed.items():
-            col1, col2 = st.columns([3, 1])
-            with col1:
-                st.markdown(f"📄 {filename}")
-                st.caption(f"{info['pages']}页 · {info['chunks']}块")
-            with col2:
-                if st.button("删除", key=f"del_{filename}"):
-                    delete_file_from_index(filename)
-                    st.cache_resource.clear()
-                    st.rerun()
-    else:
-        st.caption("暂无知识库，请上传 PDF")
-
-    st.divider()
-
-    # 当前配置信息
-    st.markdown("**当前配置：**")
-    st.caption(f"LLM: `{LLM_MODEL}`")
+    st.caption(f"LLM: `{LLM_MODEL.split('-')[0]}`")
     st.caption(f"Embedding: `{EMBEDDING_MODEL}`")
-
-    st.divider()
-    st.markdown("**对话管理：**")
-    
-    # 导出对话
-    if st.session_state.get("messages"):
-        # 生成 Markdown 内容
-        export_lines = ["# 对话记录\n"]
-        for msg in st.session_state.messages:
-            role = "用户" if msg["role"] == "user" else "助手"
-            export_lines.append(f"**{role}：** {msg['content']}\n")
-        export_content = "\n".join(export_lines)
-        
-        st.download_button(
-            label="📥 导出对话记录",
-            data=export_content,
-            file_name="chat_history.md",
-            mime="text/markdown",
-        )
-    
-    # 清空对话
-    if st.button("🗑️ 清空对话"):
-        st.session_state.messages = []
-        st.rerun()
-
-    st.markdown("**支持功能：**")
-    st.markdown("- 📖 知识库问答（RAG）")
-    st.markdown("- 📦 订单查询")
-    st.markdown("- 🔍 网络搜索")
-    st.markdown("- 💬 普通对话")
-
-# ── 主界面 ──
-indexed = get_indexed_files()
-if indexed:
-    filenames = list(indexed.keys())
-    title = f"🤖 {filenames[0].replace('.pdf', '')} 智能客服"
-    caption = f"知识库：{len(indexed)} 个文件 · 共 {sum(v['chunks'] for v in indexed.values())} 个文本块"
-else:
-    title = "🤖 RAG 智能客服"
-    caption = "请在左侧上传 PDF 知识库"
-
-st.title(title)
-st.caption(caption)
 
 # ── 初始化 Agent ──
 @st.cache_resource
 def init_agent():
     retriever = get_retriever()
     tools = get_all_tools()
-    return build_agent(retriever, tools)
+    return build_agent(retriever, tools), retriever
+
+# ── 主界面 ──
+indexed = get_indexed_files()
 
 if not indexed:
-    st.info("👈 请先在左侧上传 PDF 文件并点击「处理上传文件」")
+    st.title("🤖 RAG 智能客服")
+    st.info("👈 请先在左侧上传 PDF 文件，构建知识库后即可开始对话。")
     st.stop()
 
 try:
-    agent = init_agent()
+    agent, retriever = init_agent()
 except Exception as e:
     st.error(f"Agent 初始化失败：{e}")
     st.stop()
 
-# ── 对话 Session 管理 ──
-if "sessions" not in st.session_state:
-    st.session_state.sessions = {"默认对话": []}
-if "current_session" not in st.session_state:
-    st.session_state.current_session = "默认对话"
+# 生成助手 profile
+if st.session_state.profile is None:
+    with st.spinner("分析知识库，生成助手配置..."):
+        st.session_state.profile = get_or_generate_profile(retriever)
 
-# 侧边栏里加对话管理（放在 st.divider() 后面）
-with st.sidebar:
-    # ... 你原来的知识库部分保持不变 ...
-    
-    st.divider()
-    st.markdown("**对话管理：**")
-    
-    # 新建对话
-    new_name = st.text_input("新对话名称", placeholder="例如：法律咨询")
-    if st.button("➕ 新建对话") and new_name.strip():
-        if new_name not in st.session_state.sessions:
-            st.session_state.sessions[new_name] = []
-            st.session_state.current_session = new_name
-            st.rerun()
-        else:
-            st.warning("对话名称已存在")
+profile = st.session_state.profile
 
-    # 切换对话
-    session_names = list(st.session_state.sessions.keys())
-    selected = st.selectbox(
-        "切换对话",
-        session_names,
-        index=session_names.index(st.session_state.current_session)
-    )
-    if selected != st.session_state.current_session:
-        st.session_state.current_session = selected
-        st.rerun()
+# 标题区
+col_title, col_info = st.columns([3, 1])
+with col_title:
+    st.title(f"🤖 {profile['name']}")
+    st.caption(profile['description'])
+with col_info:
+    st.metric("知识库文件", len(indexed))
+    total_chunks = sum(v['chunks'] for v in indexed.values())
+    st.metric("文本块总数", total_chunks)
 
-    # 当前对话操作
-    current_msgs = st.session_state.sessions[st.session_state.current_session]
-    
-    col1, col2 = st.columns(2)
-    with col1:
-            if current_msgs:
-                lines = [f"# {st.session_state.current_session}\n"]
-                # 直接从 session_state 读取最新数据
-                for msg in st.session_state.sessions[st.session_state.current_session]:
-                    role = "用户" if msg["role"] == "user" else "助手"
-                    lines.append(f"**{role}：** {msg['content']}\n")
-                export_content = "\n".join(lines)
-                
-                st.download_button(
-                    label="📥 导出",
-                    data=export_content,
-                    file_name=f"{st.session_state.current_session}.md",
-                    mime="text/markdown",
-                    key=f"export_{st.session_state.current_session}_{len(current_msgs)}",
-                )
-    with col2:
-        # 删除当前对话
-        if st.button("🗑️ 清空"):
-            st.session_state.sessions[st.session_state.current_session] = []
-            st.rerun()
-            
-# 展示当前对话历史
-current_msgs = st.session_state.sessions[st.session_state.current_session]
+st.divider()
+
+# 当前对话
+current_session = st.session_state.current_session
+current_msgs = st.session_state.sessions.get(current_session, [])
+
+# 展示对话历史
 for msg in current_msgs:
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
+        if msg.get("sources"):
+            st.caption(f"📄 参考来源：{msg['sources']}")
+
+# 推荐问题（只在对话为空时显示）
+if not current_msgs and profile.get("suggestions"):
+    st.markdown("**💡 你可以这样问：**")
+    cols = st.columns(min(len(profile["suggestions"]), 3))
+    for i, suggestion in enumerate(profile["suggestions"][:6]):
+        with cols[i % 3]:
+            if st.button(suggestion, key=f"sug_{i}", use_container_width=True):
+                # 点击推荐问题直接提问
+                st.session_state["auto_prompt"] = suggestion
+                st.rerun()
+
+# 处理自动触发的推荐问题
+auto_prompt = st.session_state.pop("auto_prompt", None)
 
 # 用户输入
-if prompt := st.chat_input(f"[{st.session_state.current_session}] 问我任何问题..."):
+prompt = st.chat_input(f"向 {profile['name']} 提问...") or auto_prompt
+
+if prompt:
     with st.chat_message("user"):
         st.markdown(prompt)
-    current_msgs.append({"role": "user", "content": prompt})
+
+    st.session_state.sessions = add_message(
+        st.session_state.sessions, current_session, "user", prompt
+    )
 
     with st.chat_message("assistant"):
-        with st.spinner("检索中..."):
+        with st.spinner("思考中..."):
             result = agent.invoke({
                 "user_input": prompt,
                 "intent": "",
@@ -213,14 +234,23 @@ if prompt := st.chat_input(f"[{st.session_state.current_session}] 问我任何�
             answer = result["answer"]
             sources = result.get("sources", "")
 
-        import time
-        def stream_answer():
+        def stream_text():
             for char in answer:
                 yield char
-                time.sleep(0.02)
-        st.write_stream(stream_answer())
+                time.sleep(0.015)
+
+        st.write_stream(stream_text())
 
         if sources and result.get("intent") == "rag":
             st.caption(f"📄 参考来源：{sources}")
 
-    current_msgs.append({"role": "assistant", "content": answer})
+    # 保存带来源的消息
+    msg_with_source = {"role": "assistant", "content": answer}
+    if sources and result.get("intent") == "rag":
+        msg_with_source["sources"] = sources
+
+    st.session_state.sessions[current_session].append({"role": "user", "content": prompt})
+    st.session_state.sessions[current_session].pop(-2)  # 移除刚才加的重复user消息
+    st.session_state.sessions[current_session].append(msg_with_source)
+    save_history(st.session_state.sessions)
+    st.rerun()
