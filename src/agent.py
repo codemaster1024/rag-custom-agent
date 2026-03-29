@@ -4,9 +4,8 @@ from langchain_openai import ChatOpenAI
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.tools import BaseTool
 from typing import TypedDict
-from dotenv import load_dotenv
+from src.config import API_KEY, API_BASE_URL, LLM_MODEL
 
-load_dotenv()
 
 def parse_content(response) -> str:
     content = response.content
@@ -18,9 +17,9 @@ def parse_content(response) -> str:
 
 def get_llm():
     return ChatOpenAI(
-        model="claude-3-5-sonnet-20241022",
-        api_key=os.getenv("OPENAI_API_KEY"),
-        base_url=os.getenv("OPENAI_BASE_URL"),
+        model=LLM_MODEL,
+        api_key=API_KEY,
+        base_url=API_BASE_URL,
     )
 
 # ── 状态定义 ──
@@ -29,6 +28,7 @@ class AgentState(TypedDict):
     intent: str
     context: str
     answer: str
+    sources: str
     quality_pass: bool
     retry_count: int
 
@@ -67,7 +67,18 @@ def build_agent(retriever, tools: list):
     def rag_retrieve(state: AgentState) -> AgentState:
         docs = retriever.invoke(state["user_input"])
         context = "\n\n".join(doc.page_content for doc in docs)
-        return {"context": context}
+        # 收集来源信息
+        sources = []
+        for doc in docs:
+            source = doc.metadata.get("source", "未知")
+            page = doc.metadata.get("page", 0) + 1  # 转成从1开始
+            entry = f"{source} 第{page}页"
+            if entry not in sources:
+                sources.append(entry)
+        return {
+            "context": context,
+            "sources": ", ".join(sources),
+        }
 
     # 节点3：工具调用
     def tool_call(state: AgentState) -> AgentState:
