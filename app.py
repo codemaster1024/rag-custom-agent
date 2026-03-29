@@ -230,6 +230,7 @@ if prompt:
                 "sources": "",
                 "quality_pass": False,
                 "retry_count": 0,
+                "chat_history": current_msgs,
             })
             answer = result["answer"]
             sources = result.get("sources", "")

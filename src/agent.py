@@ -4,6 +4,7 @@ from langchain_openai import ChatOpenAI
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.tools import BaseTool
 from typing import TypedDict
+from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
 from src.config import API_KEY, API_BASE_URL, LLM_MODEL
 
 
@@ -31,6 +32,7 @@ class AgentState(TypedDict):
     sources: str
     quality_pass: bool
     retry_count: int
+    chat_history: list
 
 # ── 构建 Agent 图 ──
 def build_agent(retriever, tools: list):
@@ -93,14 +95,27 @@ def build_agent(retriever, tools: list):
     # 节点4：生成回答
     def generate_answer(state: AgentState) -> AgentState:
         context = state.get("context", "")
+        history = state.get("chat_history", [])
+
+        # 构建系统提示
+        system_content = "你是友好的中文智能客服，简洁准确地回答问题，能记住本次对话的上下文。"
         if context:
-            user_msg = f"参考信息：\n{context}\n\n用户问题：{state['user_input']}"
-        else:
-            user_msg = state["user_input"]
-        response = llm.invoke([
-            SystemMessage(content="你是友好的中文智能客服，简洁准确地回答问题。"),
-            HumanMessage(content=user_msg),
-        ])
+            system_content += f"\n\n参考信息：\n{context}"
+
+        # 构建消息列表：系统提示 + 历史 + 当前问题
+        messages = [SystemMessage(content=system_content)]
+        
+        # 加入历史消息（最多保留最近6条，避免 token 过多）
+        for msg in history[-6:]:
+            if msg["role"] == "user":
+                messages.append(HumanMessage(content=msg["content"]))
+            else:
+                messages.append(AIMessage(content=msg["content"]))
+        
+        # 加入当前问题
+        messages.append(HumanMessage(content=state["user_input"]))
+
+        response = llm.invoke(messages)
         return {"answer": parse_content(response)}
 
     # 节点5：质量检查
