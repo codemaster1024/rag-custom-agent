@@ -41,29 +41,36 @@ def build_agent(retriever, tools: list):
 
     # 节点1：意图识别
     def classify_intent(state: AgentState) -> AgentState:
-        text = state["user_input"]
-        order_kw = ["订单", "ORD", "发货", "物流", "快递"]
-        rag_kw = ["手册", "GPA", "出国", "选课", "保研", "学习", "交大", "大学"]
-        search_kw = ["最新", "今天", "现在", "版本", "新闻"]
+            text = state["user_input"]
+            
+            # 搜索意图关键词（这些是通用的，不依赖具体领域）
+            search_kw = ["最新", "今天", "现在", "几号", "实时", "新闻", "天气", "股价"]
+            
+            if any(k in text for k in search_kw):
+                # 明显需要实时信息，直接走搜索
+                intent = "tool"
+            else:
+                # 其他情况交给 LLM 判断：
+                # - rag：可以从知识库回答的问题
+                # - tool：需要搜索网络获取实时信息
+                # - chat：普通对话，不需要外部信息
+                try:
+                    response = llm.invoke([
+                        SystemMessage(content="""判断用户意图，只返回以下其中一个词：
+    - rag：问题可能在上传的文档知识库中找到答案
+    - tool：需要搜索网络获取实时或最新信息
+    - chat：普通对话，不需要查资料
 
-        text_upper = text.upper()
-        if any(k in text_upper for k in order_kw):
-            intent = "tool"
-        elif any(k in text for k in rag_kw):
-            intent = "rag"
-        elif any(k in text for k in search_kw):
-            intent = "tool"
-        else:
-            try:
-                response = llm.invoke([
-                    SystemMessage(content="判断用户意图，只返回：rag、tool 或 chat"),
-                    HumanMessage(content=text),
-                ])
-                raw = parse_content(response).strip().lower()
-                intent = "rag" if "rag" in raw else "tool" if "tool" in raw else "chat"
-            except:
-                intent = "chat"
-        return {"intent": intent, "retry_count": 0}
+    只返回一个词，不要解释。"""),
+                        HumanMessage(content=text),
+                    ])
+                    raw = parse_content(response).strip().lower()
+                    intent = "rag" if "rag" in raw else "tool" if "tool" in raw else "chat"
+                except:
+                    intent = "chat"
+            
+            return {"intent": intent, "retry_count": 0}
+    
 
     # 节点2：RAG 检索
     def rag_retrieve(state: AgentState) -> AgentState:
@@ -84,12 +91,7 @@ def build_agent(retriever, tools: list):
 
     # 节点3：工具调用
     def tool_call(state: AgentState) -> AgentState:
-        user_input = state["user_input"]
-        order_match = re.search(r'ORD\d+', user_input.upper())
-        if order_match:
-            result = tools_map["check_order"].invoke(order_match.group())
-        else:
-            result = tools_map["duckduckgo_search"].invoke(user_input)
+        result = tools_map["duckduckgo_search"].invoke(state["user_input"])
         return {"context": str(result)}
 
     # 节点4：生成回答
