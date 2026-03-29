@@ -1,0 +1,17 @@
+services:
+  rag-agent:
+    build: .
+    ports:
+      - "8501:8501"
+    volumes:
+      - ./chroma_db:/app/chroma_db    # 向量库持久化
+      - ./uploads:/app/uploads        # 上传文件持久化
+    env_file:
+      - .env                          # 自动读取 .env 配置
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8501/_stcore/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s

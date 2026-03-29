@@ -30,6 +30,7 @@ def get_llm():
 # ── 状态定义 ──
 class AgentState(TypedDict):
     user_input: str
+    rewritten_input: str 
     intent: str
     context: str
     answer: str
@@ -42,10 +43,18 @@ class AgentState(TypedDict):
 def build_agent(retriever, tools: list):
     llm = get_llm()
     tools_map = {t.name: t for t in tools}
-
+    # 节点0：问题改写
+    def rewrite_query_node(state: AgentState) -> AgentState:
+        from src.query_rewriter import rewrite_query
+        rewritten = rewrite_query(
+            state["user_input"],
+            state.get("chat_history", [])
+        )
+        return {"rewritten_input": rewritten}
+    
     # 节点1：意图识别
     def classify_intent(state: AgentState) -> AgentState:
-        text = state["user_input"]
+        text = state.get("rewritten_input") or state["user_input"]
 
         search_kw = ["最新", "今天", "现在", "几号", "实时", "新闻", "天气", "股价"]
 
@@ -84,15 +93,15 @@ def build_agent(retriever, tools: list):
     def rag_retrieve(state: AgentState) -> AgentState:
         from src.reranker import rerank_documents
         from src.config import RETRIEVER_K
-
+        query = state.get("rewritten_input") or state["user_input"]  # ← 用改写后的问题
         # 先多召回一些候选（召回数 = top_k * 3）
         broad_retriever = retriever.vectorstore.as_retriever(
             search_kwargs={"k": RETRIEVER_K * 3}
         )
-        docs = broad_retriever.invoke(state["user_input"])
+        docs = broad_retriever.invoke(query)
 
         # Rerank 重排序，取 top_k
-        reranked = rerank_documents(state["user_input"], docs, top_k=RETRIEVER_K)
+        reranked = rerank_documents(query, docs, top_k=RETRIEVER_K)
 
         context = "\n\n".join(doc.page_content for doc in reranked)
 
@@ -112,7 +121,8 @@ def build_agent(retriever, tools: list):
 
     # 节点3：工具调用
     def tool_call(state: AgentState) -> AgentState:
-        result = tools_map["duckduckgo_search"].invoke(state["user_input"])
+        query = state.get("rewritten_input") or state["user_input"]  # ← 用改写后的问题
+        result = tools_map["duckduckgo_search"].invoke(query)
         return {"context": str(result)}
 
     # 节点4：生成回答
@@ -162,13 +172,15 @@ def build_agent(retriever, tools: list):
 
     # 构建图
     graph = StateGraph(AgentState)
+    graph.add_node("rewrite",  rewrite_query_node)  # ← 补上这行
     graph.add_node("classify", classify_intent)
     graph.add_node("rag",      rag_retrieve)
     graph.add_node("tool",     tool_call)
     graph.add_node("generate", generate_answer)
     graph.add_node("quality",  quality_check)
 
-    graph.set_entry_point("classify")
+    graph.set_entry_point("rewrite")          # ← 只保留这一个
+    graph.add_edge("rewrite", "classify")
     graph.add_conditional_edges("classify", route_intent, {
         "rag":  "rag",
         "tool": "tool",

@@ -231,6 +231,7 @@ if prompt:
         with st.spinner("思考中..."):
             result = agent.invoke({
                 "user_input": prompt,
+                "rewritten_input": "",
                 "intent": "",
                 "context": "",
                 "answer": "",
