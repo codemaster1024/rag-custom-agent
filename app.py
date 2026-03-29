@@ -7,6 +7,13 @@ from src.config import LLM_MODEL, EMBEDDING_MODEL, CHROMA_DB_DIR
 from src.history import load_history, save_history, add_message, delete_session, new_session
 from src.advisor import get_or_generate_profile
 import os
+import logging
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s [%(name)s] %(message)s',
+    datefmt='%H:%M:%S'
+)
 
 st.set_page_config(
     page_title="RAG 智能客服",

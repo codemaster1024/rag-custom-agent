@@ -3,6 +3,9 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from src.config import API_KEY, API_BASE_URL, LLM_MODEL
 from src.rag import get_indexed_files
 import json
+import logging
+
+logger = logging.getLogger(__name__)
 
 def parse_content(response) -> str:
     content = response.content

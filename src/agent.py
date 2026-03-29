@@ -7,6 +7,10 @@ from typing import TypedDict
 from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
 from src.config import API_KEY, API_BASE_URL, LLM_MODEL
 
+import logging
+logger = logging.getLogger(__name__)
+
+
 
 def parse_content(response) -> str:
     content = response.content
@@ -41,49 +45,66 @@ def build_agent(retriever, tools: list):
 
     # 节点1：意图识别
     def classify_intent(state: AgentState) -> AgentState:
-            text = state["user_input"]
-            
-            # 搜索意图关键词（这些是通用的，不依赖具体领域）
-            search_kw = ["最新", "今天", "现在", "几号", "实时", "新闻", "天气", "股价"]
-            
-            if any(k in text for k in search_kw):
-                # 明显需要实时信息，直接走搜索
-                intent = "tool"
-            else:
-                # 其他情况交给 LLM 判断：
-                # - rag：可以从知识库回答的问题
-                # - tool：需要搜索网络获取实时信息
-                # - chat：普通对话，不需要外部信息
-                try:
-                    response = llm.invoke([
-                        SystemMessage(content="""判断用户意图，只返回以下其中一个词：
-    - rag：问题可能在上传的文档知识库中找到答案
-    - tool：需要搜索网络获取实时或最新信息
-    - chat：普通对话，不需要查资料
+        text = state["user_input"]
 
-    只返回一个词，不要解释。"""),
-                        HumanMessage(content=text),
-                    ])
-                    raw = parse_content(response).strip().lower()
-                    intent = "rag" if "rag" in raw else "tool" if "tool" in raw else "chat"
-                except:
-                    intent = "chat"
-            
-            return {"intent": intent, "retry_count": 0}
+        search_kw = ["最新", "今天", "现在", "几号", "实时", "新闻", "天气", "股价"]
+
+        if any(k in text for k in search_kw):
+            intent = "tool"
+            logger.info(f"意图识别：tool（关键词命中）| 问题：{text[:30]}")
+        else:
+            try:
+                # 获取知识库文件名作为上下文提示
+                from src.rag import get_indexed_files
+                indexed = get_indexed_files()
+                file_names = "、".join(indexed.keys()) if indexed else "无"
+
+                response = llm.invoke([
+                    SystemMessage(content=f"""你是一个意图分类器。当前知识库包含以下文件：{file_names}
+
+判断用户问题属于哪种意图，只返回以下其中一个词：
+- rag：问题很可能在上述知识库文件中有答案（如询问文件内容、相关知识点等）
+- tool：需要搜索网络获取实时或最新信息（知识库中不会有的内容）
+- chat：纯粹的闲聊或问候，不需要查任何资料
+
+只返回一个词，不要解释。"""),
+                    HumanMessage(content=text),
+                ])
+                raw = parse_content(response).strip().lower()
+                intent = "rag" if "rag" in raw else "tool" if "tool" in raw else "chat"
+                logger.info(f"意图识别：{intent}（LLM判断，原始返回：{raw}）| 问题：{text[:30]}")
+            except Exception as e:
+                intent = "chat"
+                logger.warning(f"意图识别失败，降级为chat：{e}")
+
+        return {"intent": intent, "retry_count": 0}
     
 
-    # 节点2：RAG 检索
+    # 节点2：RAG 检索 + Rerank
     def rag_retrieve(state: AgentState) -> AgentState:
-        docs = retriever.invoke(state["user_input"])
-        context = "\n\n".join(doc.page_content for doc in docs)
-        # 收集来源信息
+        from src.reranker import rerank_documents
+        from src.config import RETRIEVER_K
+
+        # 先多召回一些候选（召回数 = top_k * 3）
+        broad_retriever = retriever.vectorstore.as_retriever(
+            search_kwargs={"k": RETRIEVER_K * 3}
+        )
+        docs = broad_retriever.invoke(state["user_input"])
+
+        # Rerank 重排序，取 top_k
+        reranked = rerank_documents(state["user_input"], docs, top_k=RETRIEVER_K)
+
+        context = "\n\n".join(doc.page_content for doc in reranked)
+
+        # 收集来源
         sources = []
-        for doc in docs:
+        for doc in reranked:
             source = doc.metadata.get("source", "未知")
-            page = doc.metadata.get("page", 0) + 1  # 转成从1开始
+            page = doc.metadata.get("page", 0) + 1
             entry = f"{source} 第{page}页"
             if entry not in sources:
                 sources.append(entry)
+
         return {
             "context": context,
             "sources": ", ".join(sources),
@@ -104,16 +125,18 @@ def build_agent(retriever, tools: list):
         if context:
             system_content += f"\n\n参考信息：\n{context}"
 
-        # 构建消息列表：系统提示 + 历史 + 当前问题
+        # 构建消息列表
         messages = [SystemMessage(content=system_content)]
-        
-        # 加入历史消息（最多保留最近6条，避免 token 过多）
-        for msg in history[-6:]:
+
+        # 压缩历史消息（超过6轮自动摘要）
+        from src.summarizer import compress_history
+        compressed = compress_history(history, max_rounds=6)
+        for msg in compressed:
             if msg["role"] == "user":
                 messages.append(HumanMessage(content=msg["content"]))
             else:
                 messages.append(AIMessage(content=msg["content"]))
-        
+
         # 加入当前问题
         messages.append(HumanMessage(content=state["user_input"]))
 

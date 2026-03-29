@@ -8,6 +8,9 @@ from src.config import (
     API_KEY, API_BASE_URL, EMBEDDING_MODEL,
     CHROMA_DB_DIR, CHUNK_SIZE, CHUNK_OVERLAP, RETRIEVER_K
 )
+import logging
+
+logger = logging.getLogger(__name__)
 
 # 记录已处理文件的索引文件路径
 INDEX_FILE = os.path.join(CHROMA_DB_DIR, "file_index.json")
@@ -56,7 +59,7 @@ def build_vectorstore(file_bytes: bytes, filename: str) -> tuple[Chroma, bool]:
 
     # 检查是否已处理过
     if index.get(filename, {}).get("md5") == file_md5:
-        print(f"⏭️ {filename} 已存在，跳过向量化")
+        logger.info(f"⏭️ {filename} 已存在，跳过向量化")
         return load_vectorstore(), False
 
     # 解析 PDF
@@ -80,7 +83,7 @@ def build_vectorstore(file_bytes: bytes, filename: str) -> tuple[Chroma, bool]:
     if not pages:
         raise ValueError("PDF 中未能提取到任何文字，可能是扫描件或图片型 PDF")
 
-    print(f"✅ {filename}：加载 {len(pages)} 页")
+    logger.info(f"✅ {filename}：加载 {len(pages)} 页")
 
     # 切割
     splitter = RecursiveCharacterTextSplitter(
@@ -88,7 +91,7 @@ def build_vectorstore(file_bytes: bytes, filename: str) -> tuple[Chroma, bool]:
         chunk_overlap=CHUNK_OVERLAP,
     )
     chunks = splitter.split_documents(pages)
-    print(f"✅ 切割成 {len(chunks)} 个文本块")
+    logger.info(f"✅ 切割成 {len(chunks)} 个文本块")
 
     # 向量化（追加到现有库）
     try:
@@ -102,7 +105,7 @@ def build_vectorstore(file_bytes: bytes, filename: str) -> tuple[Chroma, bool]:
                 embedding=embeddings,
                 persist_directory=CHROMA_DB_DIR,
             )
-        print(f"✅ 向量化完成，已追加到知识库")
+        logger.info(f"✅ 向量化完成，已追加到知识库")
     except Exception as e:
         raise ConnectionError(f"向量化失败，请检查 API Key 和网络：{e}")
 
